@@ -94,19 +94,24 @@ def _secure_transport(operator, key, values):
 def _block_public_access(bucket):
     block = _dict(bucket.get("public_access_block"))
     off = [name for name in BPA_SETTINGS if block.get(name) is not True]
-    if off:
+    message = f"Block Public Access settings not enabled: {', '.join(off)}."
+    fix = "Enable all four Block Public Access settings on the bucket."
+    if _sensitive(bucket) and len(off) == len(BPA_SETTINGS):
+        # The export has no ACLs, so public exposure can be neither confirmed nor ruled out.
         yield _finding(
             "block-public-access",
-            _by_sensitivity(bucket),
-            f"Block Public Access settings not enabled: {', '.join(off)}.",
-            "Enable all four Block Public Access settings on the bucket.",
+            "CRITICAL",
+            f"{message} Nothing prevents public access to this sensitive bucket.",
+            f"Check the bucket and object ACLs now to ensure no data is exposed. {fix}",
         )
+    elif off:
+        yield _finding("block-public-access", _by_sensitivity(bucket), message, fix)
 
 
 def _encryption(bucket):
     encryption = _dict(bucket.get("encryption"))
     kind = encryption.get("type")
-    fix = "Use SSE-KMS with a customer managed key."
+    fix = "Use SSE-KMS with a customer managed key, and let only the roles that need the files decrypt."
     if kind not in ("SSE-S3", *KMS_TYPES):
         yield _finding(
             "encryption",
@@ -117,7 +122,10 @@ def _encryption(bucket):
     elif not _sensitive(bucket):
         return
     elif kind not in KMS_TYPES:
-        yield _finding("encryption", "HIGH", f"Sensitive bucket uses {kind} instead of KMS.", fix)
+        yield _finding("encryption", "HIGH", (
+            f"Sensitive bucket uses {kind}: anyone allowed to read the files gets them decrypted, "
+            "with no separate key permission."
+        ), fix)
     else:
         key_id = encryption.get("key_id")
         if not isinstance(key_id, str) or not key_id or re.search(r"(^|:)alias/aws/", key_id):
@@ -133,8 +141,8 @@ def _transport(bucket):
     """Rules missing-policy, tls-inverted and tls."""
     statements = _statements(bucket)
     fix = (
-        "Add a Deny for Principal * and s3:* on both the bucket and its objects, "
-        'with only the condition Bool aws:SecureTransport "false".'
+        "Add a policy statement that denies everyone any request made without HTTPS, "
+        "covering both the bucket and its objects."
     )
     if not statements:
         yield _finding(
@@ -145,23 +153,27 @@ def _transport(bucket):
         )
         return
 
-    inverted = []
+    inverted = False
     for statement in statements:
         values = {_secure_transport(*c) for c in _conditions(statement)}
         effect = statement.get("Effect")
+        label = statement.get("Sid") or "without Sid"
         if effect == "Deny" and "true" in values:
-            inverted.append("a Deny applies when aws:SecureTransport is true (HTTPS is denied)")
+            inverted = True
+            yield _finding(
+                "tls-inverted",
+                "HIGH",
+                f"The HTTPS condition in statement {label} is backwards: it blocks HTTPS and does not block HTTP.",
+                "In that statement, change the aws:SecureTransport value from true to false.",
+            )
         if effect == "Allow" and "false" in values:
-            inverted.append("an Allow applies when aws:SecureTransport is false (HTTP is granted)")
-    if inverted:
-        yield _finding(
-            "tls-inverted",
-            "HIGH",
-            f"Inverted TLS condition: {'; '.join(dict.fromkeys(inverted))}. "
-            "This does not deny plain HTTP.",
-            # Adding a second Deny next to an inverted one would block all access.
-            f"Remove the inverted statement first. {fix}",
-        )
+            inverted = True
+            yield _finding(
+                "tls-inverted",
+                "HIGH",
+                f"The HTTPS condition in statement {label} is backwards: it grants access over HTTP.",
+                "In that statement, change the aws:SecureTransport value from false to true.",
+            )
 
     resources = [
         resource
@@ -171,17 +183,30 @@ def _transport(bucket):
         if isinstance(resource, str)
     ]
     name = bucket.get("name")
-    uncovered = []
     # The long suffix stands for "any key": longer than S3 allows, so only a wildcard matches it.
-    for label, suffix in (("the bucket ARN", ""), ("all objects", "/" + "\0" * 1025)):
-        if not (name and any(_matches(r, f"{name}{suffix}") for r in resources)):
-            uncovered.append(label)
-
-    if len(uncovered) == 1:
-        yield _finding("tls", "LOW", f"TLS is not enforced on {uncovered[0]}.", fix)
-    elif uncovered and not inverted:
+    on_bucket, on_objects = (
+        bool(name) and any(_matches(r, f"{name}{suffix}") for r in resources)
+        for suffix in ("", "/" + "\0" * 1025)
+    )
+    if on_objects and not on_bucket:
         yield _finding(
-            "tls", _by_sensitivity(bucket), "No statement enforces TLS; HTTP is not denied.", fix
+            "tls",
+            "LOW",
+            "HTTPS is required for the objects but not for the bucket itself, "
+            "so requests such as listing its files can use plain HTTP.",
+            "Add the bucket itself to the resources of the statement that requires HTTPS.",
+        )
+    elif on_bucket and not on_objects:
+        yield _finding(
+            "tls",
+            _by_sensitivity(bucket),
+            "HTTPS is required for the bucket but not for all of its objects, "
+            "so files can be transferred over plain HTTP.",
+            "Add all of the bucket's objects to the resources of the statement that requires HTTPS.",
+        )
+    elif not on_bucket and not inverted:
+        yield _finding(
+            "tls", _by_sensitivity(bucket), "No statement requires HTTPS, so plain HTTP is accepted.", fix
         )
 
 
@@ -256,6 +281,14 @@ def _kms_access(bucket):
             "Export the key policy and review who can decrypt.",
         )
         return
+
+    if not principals:
+        yield _finding(
+            "kms-access",
+            "LOW",
+            "Files are encrypted with KMS but no principal is allowed to decrypt, so nobody can read them.",
+            "Allow only the roles that need the files to decrypt with the key.",
+        )
 
     granted = {
         p for s in _statements(bucket) if s.get("Effect") == "Allow" for p in _aws_principals(s)

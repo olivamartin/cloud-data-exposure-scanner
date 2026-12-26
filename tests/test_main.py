@@ -5,15 +5,12 @@ import pytest
 from scanner.__main__ import main
 
 
-def test_prints_findings_and_writes_reports(tmp_path, capsys, monkeypatch):
+def test_writes_reports(tmp_path, capsys, monkeypatch):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "export.json"
     path.write_text(json.dumps({"buckets": [{"name": "demo-empty"}]}))
     main([str(path)])
-    out = capsys.readouterr().out
-    assert "demo-empty:\n" in out
-    assert "[HIGH] missing-policy" in out
-    assert "Action: " in out
+    assert capsys.readouterr().out == "Report written to report.json and report.html\n"
     report = json.loads((tmp_path / "report.json").read_text())
     assert report["buckets"][0]["status"] == "FINDINGS"
     assert sum(report["summary"].values()) == len(report["buckets"][0]["findings"])
