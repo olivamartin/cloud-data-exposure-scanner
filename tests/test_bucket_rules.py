@@ -62,12 +62,15 @@ def test_compliant_bucket_is_ok():
     "overrides, severity",
     [
         ({"public_access_block": dict.fromkeys(BPA, True) | {BPA[0]: False}}, "HIGH"),
-        ({"public_access_block": dict.fromkeys(BPA, "true")}, "HIGH"),
+        ({"public_access_block": dict.fromkeys(BPA, "true")}, "CRITICAL"),
+        ({"public_access_block": dict.fromkeys(BPA, False)}, "CRITICAL"),
         ({"public_access_block": None, "tags": PUBLIC}, "MEDIUM"),
     ],
 )
 def test_block_public_access(overrides, severity):
-    assert found(build(**overrides), "block-public-access") == [("block-public-access", severity)]
+    bucket = build(**overrides)
+    assert found(bucket, "block-public-access") == [("block-public-access", severity)]
+    assert ("ACLs" in audit_bucket(bucket)[0]["recommendation"]) == (severity == "CRITICAL")
 
 
 @pytest.mark.parametrize(
@@ -111,8 +114,8 @@ def test_tls_enforced(statements):
 
 
 def test_single_dict_statement():
-    bucket = build(policy={"Statement": tls()}, key_policy_decrypt_principals=[])
-    assert audit_bucket(bucket) == []
+    bucket = build(policy={"Statement": tls()})
+    assert found(bucket, "tls", "missing-policy") == []
 
 
 @pytest.mark.parametrize(
@@ -132,30 +135,29 @@ def test_tls_not_enforced(statement):
 
 
 @pytest.mark.parametrize(
-    "resource, uncovered",
+    "resource, severity, message",
     [
-        (ARN, "all objects"),
-        (f"{ARN}/*", "the bucket ARN"),
-        ([ARN, f"{ARN}/public/*"], "all objects"),
+        (ARN, "HIGH", "not for all of its objects"),
+        (f"{ARN}/*", "LOW", "not for the bucket itself"),
+        ([ARN, f"{ARN}/public/*"], "HIGH", "not for all of its objects"),
     ],
 )
-def test_tls_partial_coverage(resource, uncovered):
+def test_tls_partial_coverage(resource, severity, message):
     [finding] = audit_bucket(build(tls(Resource=resource), GRANT))
-    assert (finding["rule"], finding["severity"]) == ("tls", "LOW")
-    assert uncovered in finding["message"]
+    assert (finding["rule"], finding["severity"]) == ("tls", severity)
+    assert message in finding["message"]
 
 
 @pytest.mark.parametrize(
-    "statement",
+    "statement, advice",
     [
-        tls(Condition={"Bool": {"aws:SecureTransport": "true"}}),
-        allow({"AWS": ROLE}, {"Bool": {"aws:SecureTransport": False}}),
+        (tls(Condition={"Bool": {"aws:SecureTransport": "true"}}), "from true to false"),
+        (allow({"AWS": ROLE}, {"Bool": {"aws:SecureTransport": False}}), "from false to true"),
     ],
 )
-def test_tls_inverted(statement):
+def test_tls_inverted(statement, advice):
     assert found(build(statement), "tls", "tls-inverted") == [("tls-inverted", "HIGH")]
-    advice = [f["recommendation"] for f in audit_bucket(build(statement)) if f["rule"] == "tls-inverted"]
-    assert advice[0].startswith("Remove the inverted statement")
+    assert any(advice in f["recommendation"] for f in audit_bucket(build(statement)))
 
 
 @pytest.mark.parametrize(
@@ -197,7 +199,8 @@ def test_public_principal_source_arn_names_service():
     [allow(), {"Effect": "Allow", "NotPrincipal": {"AWS": ROLE}, "Action": "s3:*"}],
 )
 def test_public_principal_unconditional_sorts_first(statement):
-    findings = audit_bucket(build(tls(), GRANT, statement, public_access_block=None))
+    partial = dict.fromkeys(BPA, True) | {BPA[0]: False}
+    findings = audit_bucket(build(tls(), GRANT, statement, public_access_block=partial))
     assert [f["severity"] for f in findings] == ["CRITICAL", "HIGH"]
 
 
@@ -210,6 +213,7 @@ def test_service_principal_is_not_public():
     "principals, severity",
     [
         (None, "LOW"),
+        ([], "LOW"),
         (["*"], "CRITICAL"),
         (["arn:aws:iam::123456789012:root"], "MEDIUM"),
         (["123456789012"], "MEDIUM"),
@@ -222,13 +226,16 @@ def test_kms_access(principals, severity):
 
 
 def test_kms_access_skipped_without_kms():
-    bucket = build(encryption={"type": "SSE-S3"}, key_policy_decrypt_principals=["*"])
+    bucket = build(encryption={"type": "SSE-S3"}, key_policy_decrypt_principals=[])
     assert found(bucket, "kms-access") == []
 
 
 def test_name_only_bucket_is_not_safe():
-    rules = ("block-public-access", "encryption", "missing-policy")
-    assert found({"name": NAME}, *rules) == [(rule, "HIGH") for rule in rules]
+    assert found({"name": NAME}, "block-public-access", "encryption", "missing-policy") == [
+        ("block-public-access", "CRITICAL"),
+        ("encryption", "HIGH"),
+        ("missing-policy", "HIGH"),
+    ]
 
 
 def test_malformed_values_do_not_crash():
