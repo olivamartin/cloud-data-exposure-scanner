@@ -3,3 +3,5 @@ mcp.jsonl
 .claude/settings.local.json
 .venv/
 __pycache__/
+report.json
+report.html
