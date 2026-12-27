@@ -65,6 +65,9 @@ def hardening(bucket):
                 advice += " Add an EmergencyAdministrator role to the exceptions, to avoid being locked out."
             return advice
 
+    if not _sensitive(bucket):
+        return "Not needed: the bucket is tagged as not sensitive."
+
     allows = [s for s in statements if s.get("Effect") == "Allow"]
     roles = {p for s in allows for p in _aws_principals(s) if p != "*"}
     services = {
@@ -73,15 +76,14 @@ def hardening(bucket):
         for p in _as_list(_dict(s.get("Principal")).get("Service"))
         if isinstance(p, str)
         # A sensitive bucket should not be behind CloudFront: see _cloudfront.
-        and not (_sensitive(bucket) and p == "cloudfront.amazonaws.com")
+        and p != "cloudfront.amazonaws.com"
     }
-    advice = "" if _sensitive(bucket) else "Not required, since the bucket holds no sensitive data, but good practice. "
     if not roles | services:
-        return advice + (
+        return (
             "First identify the roles that need access, allow them in the bucket policy and create an "
             "EmergencyAdministrator role. Only then deny all other access to the bucket and its objects."
         )
-    advice += (
+    advice = (
         f"Deny all access to the bucket and its objects except for {_names(roles | services)} and an "
         "EmergencyAdministrator role. Create that role first, to avoid being locked out."
     )
@@ -201,9 +203,11 @@ def _cloudfront(bucket):
         yield _finding(
             "sensitive-cloudfront",
             "HIGH",
-            "Sensitive bucket is behind CloudFront.",
-            f"CloudFront can serve its files to the internet, and {_data(bucket)}.",
-            "Take the bucket out from behind CloudFront: remove the origin and its policy statement.",
+            "Sensitive bucket is behind CloudFront. The export does not include the distribution settings, "
+            "so it cannot confirm whether the files are public.",
+            f"A public distribution could serve the files to the internet, and {_data(bucket)}.",
+            "Take the bucket out from behind CloudFront: remove the origin and its policy statement. "
+            "Check the distribution: if it serves these files publicly, escalate to critical.",
         )
 
 
@@ -486,6 +490,7 @@ def _kms_access(bucket):
             "kms-access",
             "MEDIUM",
             f"Can decrypt but the bucket policy does not grant it access: {', '.join(others)}.",
-            "More identities than expected can decrypt, but they still need access to the files.",
+            "More identities than expected can decrypt. They still need access to the files, but IAM policies "
+            "are not in the export, so access that way cannot be ruled out.",
             "Confirm it is needed or remove it from the key policy.",
         )
