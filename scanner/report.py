@@ -4,7 +4,7 @@ from html import escape
 from scanner.bucket_rules import SEVERITIES, audit_bucket, hardening, priority
 
 
-def build_report(buckets):
+def build_report(buckets, logs):
     results = []
     for bucket in buckets:
         findings = audit_bucket(bucket)
@@ -17,12 +17,20 @@ def build_report(buckets):
         })
     # Buckets follow the priority of their worst finding; OK buckets go last.
     results.sort(key=lambda r: priority(r["findings"][0]) if r["findings"] else (len(SEVERITIES),))
-    severities = [f["severity"] for result in results for f in result["findings"]]
     return {
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "summary": {severity: severities.count(severity) for severity in SEVERITIES},
+        "summary": {
+            "buckets": _count_severities(f for result in results for f in result["findings"]),
+            "logs": _count_severities(logs["findings"]),
+        },
         "buckets": results,
+        "logs": logs,
     }
+
+
+def _count_severities(findings):
+    severities = [f["severity"] for f in findings]
+    return {severity: severities.count(severity) for severity in SEVERITIES}
 
 
 STYLE = """
@@ -46,6 +54,8 @@ tbody { border-top: 3px solid #1a1a1a; }
 .LOW { color: #1f4e79; }
 .OK { color: #1a5e20; }
 code { font-size: .9em; }
+.evidence { display: block; margin-top: .5rem; padding: .25rem .5rem; background: #f4f4f4;
+  border: 1px solid #767676; white-space: pre-wrap; }
 @media print {
   body { max-width: none; padding: 0; font-size: 10pt; }
   .scroll { overflow: visible; }
@@ -75,16 +85,62 @@ def _bucket_rows(bucket):
     return "<tbody>\n" + "\n".join(rows) + "\n</tbody>"
 
 
+def _count(number, noun):
+    return f"{escape(str(number))} {noun}{'' if number == 1 else 's'}"
+
+
+def _summary(counts):
+    items = "\n".join(
+        f'<li><span class="severity {escape(severity)}">{escape(severity)}</span>'
+        f"<strong>{escape(str(count))}</strong></li>"
+        for severity, count in counts.items()
+    )
+    return f'<ul class="summary">\n{items}\n</ul>'
+
+
+def _log_row(finding):
+    line = escape(str(finding["line"]))
+    if finding["id"] is not None:
+        line += f"<br>id {escape(str(finding['id']))}"
+    severity = escape(finding["severity"])
+    return (
+        f'<tr><th scope="row">{line}</th>'
+        f'<td class="severity {severity}">{severity}</td>'
+        f"<td><code>{escape(finding['rule'])}</code><br>{escape(finding['message'])}"
+        f"<br><strong>Why {severity}:</strong> {escape(finding['why'])}"
+        f'<code class="evidence">{escape(finding["evidence"])}</code></td>'
+        f"<td>{escape(finding['recommendation'])}</td></tr>"
+    )
+
+
+def _logs_section(logs):
+    scanned = logs["lines_scanned"]
+    if not scanned:
+        return "<p>The log file had no lines, so no log content was checked.</p>"
+    if not logs["findings"]:
+        return f"<p>{_count(scanned, 'log line')} scanned, no risks found.</p>"
+    rows = "\n".join(_log_row(finding) for finding in logs["findings"])
+    return f"""<div class="scroll" role="region" aria-label="Log findings" tabindex="0">
+<table>
+<caption>Risks and sensitive data found in the logs, most severe first</caption>
+<thead>
+<tr><th scope="col">Line</th><th scope="col">Severity</th>
+<th scope="col">Finding</th><th scope="col">Recommended action</th></tr>
+</thead>
+<tbody>
+{rows}
+</tbody>
+</table>
+</div>"""
+
+
 def render_html(report):
     """Return the report as one self-contained HTML page. Every report value is escaped."""
     buckets = report["buckets"]
-    reviewed = f"{len(buckets)} bucket{'' if len(buckets) == 1 else 's'} reviewed"
+    logs = report["logs"]
+    reviewed = f"{_count(len(buckets), 'bucket')} reviewed"
+    scanned = f"{_count(logs['lines_scanned'], 'log line')} scanned"
     with_findings = sum(1 for bucket in buckets if bucket["findings"])
-    counts = "\n".join(
-        f'<li><span class="severity {escape(severity)}">{escape(severity)}</span>'
-        f"<strong>{escape(str(count))}</strong></li>"
-        for severity, count in report["summary"].items()
-    )
     if buckets:
         body = "\n".join(_bucket_rows(bucket) for bucket in buckets)
         table = f"""<div class="scroll" role="region" aria-label="Bucket findings" tabindex="0">
@@ -104,20 +160,21 @@ def render_html(report):
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>S3 security report</title>
+<title>S3 and log security report</title>
 <style>{STYLE}</style>
 </head>
 <body>
 <main>
-<h1>S3 security report</h1>
+<h1>S3 and log security report</h1>
 <p>Generated <time datetime="{escape(report["generated_at"])}">{escape(report["generated_at"])}</time></p>
-<p>{reviewed}, {with_findings} with findings</p>
-<h2>Findings by severity</h2>
-<ul class="summary">
-{counts}
-</ul>
-<h2>Buckets</h2>
+<h2>Bucket findings</h2>
+<p>{reviewed}, {with_findings} with findings.</p>
+{_summary(report["summary"]["buckets"])}
 {table}
+<h2>Log findings</h2>
+<p>{scanned}, {_count(len(logs["findings"]), "finding")}.</p>
+{_summary(report["summary"]["logs"])}
+{_logs_section(logs)}
 </main>
 </body>
 </html>
