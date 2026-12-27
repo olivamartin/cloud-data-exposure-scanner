@@ -239,13 +239,13 @@ def test_hardening_advice():
     advice = hardening(build(tls(), GRANT, allow()))
     assert "except for demo-app and an EmergencyAdministrator role" in advice
     assert hardening(build(policy=None)).startswith("First identify the roles that need access")
-    assert hardening(build(tags=PUBLIC)).startswith("Not required")
+    assert hardening(build(tags=PUBLIC)).startswith("Not needed")
 
 
 def test_hardening_exempts_services():
     cdn = allow({"Service": "cloudfront.amazonaws.com"})
-    advice = hardening(build(tls(), cdn, tags=PUBLIC))
-    assert "except for cloudfront.amazonaws.com and an EmergencyAdministrator role" in advice
+    advice = hardening(build(tls(), allow({"Service": "logging.s3.amazonaws.com"})))
+    assert "except for logging.s3.amazonaws.com and an EmergencyAdministrator role" in advice
     assert "aws:SourceArn" in advice
     assert "cloudfront" not in hardening(build(tls(), GRANT, cdn))
 
