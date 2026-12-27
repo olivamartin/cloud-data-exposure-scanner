@@ -5,3 +5,5 @@ mcp.jsonl
 __pycache__/
 report.json
 report.html
+tests/fixtures/buckets_sample.json
+tests/test_sample.py

@@ -5,10 +5,10 @@ import re
 from fnmatch import fnmatchcase
 
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
-# Order of findings with the same severity: public exposure, then CloudFront, then HTTPS, then the rest.
+# Order of findings with the same severity: an existing path to the internet goes before a missing protection.
 RULE_ORDER = (
-    "block-public-access",
     "sensitive-cloudfront",
+    "block-public-access",
     "missing-policy",
     "tls-inverted",
     "tls",
@@ -351,19 +351,31 @@ def _matches(pattern, path):
 
 
 def _public_principal(bucket):
+    restricted = _restricts_public(bucket)
     for index, statement in enumerate(_statements(bucket)):
-        everyone = "*" in _aws_principals(statement) or "NotPrincipal" in statement
         conditions = list(_conditions(statement))
-        if statement.get("Effect") != "Allow" or not everyone:
+        if not _allows_everyone(statement):
             continue
         if any(_restrictive(*c, RESTRICTIVE_KEYS) for c in conditions):
             continue
         message = f"Statement {statement.get('Sid') or index} allows everyone (*)"
         fix = "Replace the wildcard with the specific principals that need access."
         if not statement.get("Condition"):
-            severity = "CRITICAL"
-            message += " with no condition."
-            why = f"Nothing limits who can use this access, and {_data(bucket)}."
+            if restricted:
+                message += " with no condition."
+                severity = _by_sensitivity(bucket)
+                why = (
+                    "Block Public Access keeps the public out, but any user or role in the AWS account "
+                    f"can use this access, and {_data(bucket)}."
+                )
+            else:
+                severity = "CRITICAL"
+                message += " with no condition, and Block Public Access is not enabled to stop it."
+                why = (
+                    "The policy opens the bucket to the internet and the protection that would block it is off, "
+                    f"and {_data(bucket)}. With that protection on, it would be {_by_sensitivity(bucket)}."
+                )
+                fix += " Enable all four Block Public Access settings now."
         elif any(_restrictive(*c, ("aws:sourcearn",)) for c in conditions):
             severity = "MEDIUM"
             message += ", limited only by an ARN condition (aws:SourceArn)."
@@ -381,6 +393,16 @@ def _public_principal(bucket):
             severity = "LOW"
             why = "Anyone may be able to read the files, but the bucket holds no sensitive data."
         yield _finding("public-principal", severity, message, why, fix)
+
+
+def _restricts_public(bucket):
+    # This setting limits a public policy to the bucket owner's account and AWS services.
+    return _dict(bucket.get("public_access_block")).get("RestrictPublicBuckets") is True
+
+
+def _allows_everyone(statement):
+    everyone = "*" in _aws_principals(statement) or "NotPrincipal" in statement
+    return statement.get("Effect") == "Allow" and everyone
 
 
 def _read_only(statement):
@@ -426,11 +448,29 @@ def _kms_access(bucket):
     roots = [p for p in principals if p.endswith(":root") or re.fullmatch(r"\d{12}", p)]
     others = [p for p in principals if p != "*" and p not in roots and p not in granted]
     if "*" in principals:
+        open_policy = not _restricts_public(bucket) and any(
+            _allows_everyone(s) and not s.get("Condition") for s in _statements(bucket)
+        )
+        message = "The key policy lets everyone (*) decrypt"
+        severity = "CRITICAL" if _sensitive(bucket) else "MEDIUM"
+        if open_policy:
+            message += ", the bucket policy allows everyone (*) and Block Public Access is not enabled to stop it."
+            why = f"Outsiders can both get the files and decrypt them, and {_data(bucket)}."
+        elif bucket.get("cloudfront_origin") is True:
+            message += " and the bucket is behind CloudFront."
+            why = f"CloudFront can decrypt the files and serve them to the internet, and {_data(bucket)}."
+        else:
+            severity = _by_sensitivity(bucket)
+            message += "."
+            why = (
+                "The key no longer protects the files, but nothing in the export lets outsiders reach them, "
+                f"and {_data(bucket)}."
+            )
         yield _finding(
             "kms-access",
-            "CRITICAL",
-            "The key policy lets everyone (*) decrypt.",
-            "The key no longer protects anything: whoever gets the files can read them.",
+            severity,
+            message,
+            why,
             "Remove the wildcard and name the roles that need to decrypt.",
         )
     if roots:

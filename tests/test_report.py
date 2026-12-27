@@ -53,13 +53,13 @@ def test_buckets_sorted_by_worst_finding():
         "encryption": {"type": "SSE-KMS", "key_id": "alias/demo"},
         "key_policy_decrypt_principals": ["*"],
     }
-    kms = {"name": "demo-critical"} | protected
+    kms = {"name": "demo-critical", "cloudfront_origin": True} | protected
     cdn = {"name": "demo-cdn", "cloudfront_origin": True} | protected
     cdn["key_policy_decrypt_principals"] = []
     http = {"name": "demo-http"} | protected | {"key_policy_decrypt_principals": []}
     report = build_report([http, cdn, {"name": "demo-open"}, kms])
     names = [bucket["name"] for bucket in report["buckets"]]
-    assert names == ["demo-critical", "demo-open", "demo-cdn", "demo-http"]
+    assert names == ["demo-critical", "demo-cdn", "demo-open", "demo-http"]
 
 
 def test_no_buckets():

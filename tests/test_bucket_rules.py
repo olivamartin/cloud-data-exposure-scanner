@@ -202,9 +202,10 @@ def test_public_principal_source_arn_names_service():
     [allow(), {"Effect": "Allow", "NotPrincipal": {"AWS": ROLE}, "Action": "s3:*"}],
 )
 def test_public_principal_unconditional_sorts_first(statement):
-    partial = dict.fromkeys(BPA, True) | {BPA[0]: False}
+    partial = dict.fromkeys(BPA, True) | {"RestrictPublicBuckets": False}
     findings = audit_bucket(build(tls(), GRANT, statement, public_access_block=partial))
     assert [f["severity"] for f in findings] == ["CRITICAL", "HIGH"]
+    assert "Block Public Access is not enabled" in findings[0]["message"]
 
 
 @pytest.mark.parametrize(
@@ -212,16 +213,22 @@ def test_public_principal_unconditional_sorts_first(statement):
     [("s3:GetObject", "LOW"), (["s3:GetObject", "s3:PutObject"], "CRITICAL"), ("s3:*", "CRITICAL")],
 )
 def test_public_principal_not_sensitive(action, severity):
-    bucket = build(tls(), GRANT, allow() | {"Action": action}, tags=PUBLIC)
+    bucket = build(tls(), GRANT, allow() | {"Action": action}, tags=PUBLIC, public_access_block=None)
     assert found(bucket, "public-principal") == [("public-principal", severity)]
+
+
+def test_public_principal_limited_by_block_public_access():
+    statements = (tls(), GRANT, allow() | {"Action": "s3:*"})
+    assert found(build(*statements), "public-principal") == [("public-principal", "HIGH")]
+    assert found(build(*statements, tags=PUBLIC), "public-principal") == [("public-principal", "MEDIUM")]
 
 
 def test_findings_order_and_reasons():
     bucket = build(public_access_block=None, cloudfront_origin=True, policy=None, encryption={"type": "SSE-S3"})
     findings = audit_bucket(bucket)
     assert [f["rule"] for f in findings] == [
-        "block-public-access",
         "sensitive-cloudfront",
+        "block-public-access",
         "missing-policy",
         "encryption",
     ]
@@ -294,7 +301,7 @@ def test_service_principal_is_not_public():
     [
         (None, "LOW"),
         ([], "LOW"),
-        (["*"], "CRITICAL"),
+        (["*"], "HIGH"),
         (["arn:aws:iam::123456789012:root"], "MEDIUM"),
         (["123456789012"], "MEDIUM"),
         ([ROLE, OTHER], "MEDIUM"),
@@ -303,6 +310,25 @@ def test_service_principal_is_not_public():
 def test_kms_access(principals, severity):
     bucket = build(key_policy_decrypt_principals=principals)
     assert found(bucket, "kms-access") == [("kms-access", severity)]
+
+
+@pytest.mark.parametrize(
+    "overrides, severity",
+    [
+        ({"public_access_block": None}, "CRITICAL"),
+        ({"public_access_block": None, "tags": PUBLIC}, "MEDIUM"),
+        ({"cloudfront_origin": True}, "CRITICAL"),
+        ({}, "HIGH"),
+    ],
+)
+def test_kms_open_to_everyone(overrides, severity):
+    bucket = build(tls(), GRANT, allow(), key_policy_decrypt_principals=["*"], **overrides)
+    assert found(bucket, "kms-access") == [("kms-access", severity)]
+
+
+def test_kms_open_but_no_public_policy():
+    bucket = build(key_policy_decrypt_principals=["*"], public_access_block=None)
+    assert found(bucket, "kms-access") == [("kms-access", "HIGH")]
 
 
 def test_kms_access_skipped_without_kms():
