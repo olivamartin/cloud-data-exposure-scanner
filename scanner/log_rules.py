@@ -30,6 +30,22 @@ NOT_A_SECRET = re.compile(
 # Part of a presigned URL: masked, but not a finding of its own.
 SESSION_TOKEN = re.compile(r"""X-Amz-Security-Token=([^&\s"'<>\\]++)""", re.IGNORECASE)
 
+# What stands right before a presigned URL, such as "PUT https://" or "presign put https://".
+# Lowercase "get" alone is ordinary text ("failed to get https://").
+METHOD = re.compile(r"\b(?:GET|PUT|presign(?:ed)?[ _-](?i:get|put))$")
+METHOD_TEXT = {
+    "PUT": (
+        "Possible tampering: a presigned upload URL was written to the log with its signature.",
+        ("Until it expires, anyone who can read the log could use it to overwrite that file without "
+        "AWS credentials. It does not let them read it."),
+    ),
+    "GET": (
+        "Possible data exposure: a presigned download URL was written to the log with its signature.",
+        ("Until it expires, anyone who can read the log could use it to download that file without "
+        "AWS credentials. It does not let them change it."),
+    ),
+}
+
 # (pattern, rule, severity, message, why, recommendation). The last group that matches is the secret.
 DETECTORS = [
     (
@@ -53,9 +69,9 @@ DETECTORS = [
         ),
         "presigned-url",
         "HIGH",
-        "Presigned URL is written to the log with its signature.",
-        ("Anyone who has the URL can use it without AWS credentials, but only for one request type "
-        "on one object and until it expires."),
+        "Possible data exposure: a presigned URL was written to the log with its signature.",
+        ("Until it expires, anyone who can read the log could use it without AWS credentials to download "
+        "or overwrite that file. The log does not show which of the two it allows."),
         ("Log only bucket and object key and use a short expiry. If the URL is still valid, "
         "invalidate it by disabling the signing credentials."),
     ),
@@ -125,13 +141,15 @@ def _scan_line(number, line):
         return []
     record_id = record.get("id")
     evidence = _mask(" ".join(shown), secrets)[:EVIDENCE_LIMIT]
+    # Another finding already shows the whole line, so a key id only shows its own fragment.
+    repeated = any(f["rule"] != "access-key-id" for f in findings)
     return [
         {
             "line": number,
             "id": None if record_id is None else _mask(str(record_id), secrets),
             **finding,
             "message": _mask(finding["message"], secrets),
-            "evidence": evidence,
+            "evidence": finding.get("evidence", evidence) if repeated else evidence,
         }
         for finding in findings
     ]
@@ -167,7 +185,15 @@ def _detect(text, findings, secrets):
             secret = match[match.lastindex]
             # Do not report twice a token that is already part of another secret.
             if not any(secret in known for known in secrets):
-                findings.append(_finding(*details))
+                finding = _finding(*details)
+                if finding["rule"] == "presigned-url":
+                    before_url = text[: text.rfind(" ", 0, match.start()) + 1][-20:].rstrip()
+                    method = METHOD.search(before_url)
+                    if method:
+                        finding["message"], finding["why"] = METHOD_TEXT[method[0][-3:].upper()]
+                elif finding["rule"] == "access-key-id":
+                    finding["evidence"] = secret[:4] + "****"
+                findings.append(finding)
                 secrets.append(secret)
     secrets += SESSION_TOKEN.findall(text)
 

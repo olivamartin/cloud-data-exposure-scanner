@@ -129,6 +129,33 @@ def test_presigned_url_and_key_id(tmp_path, url, signature, id_rule_severity):
     assert_hidden(result, signature, SESSION, KEY_ID, TEMP_ID)
 
 
+@pytest.mark.parametrize(
+    ("before", "expected"),
+    [
+        ("presign put ", "overwrite that file"),
+        ("PUT ", "overwrite that file"),
+        ("presigned_get ", "download that file"),
+        ("GET ", "download that file"),
+        ("failed to get ", "does not show which"),
+        ("OUTPUT ", "does not show which"),
+        ("", "does not show which"),
+    ],
+)
+def test_presigned_url_method(tmp_path, before, expected):
+    finding = scan(tmp_path, record(f"{before}{SIGV4}"))["findings"][0]
+
+    assert finding["severity"] == "HIGH"
+    assert expected in finding["why"]
+
+
+def test_key_id_evidence_is_not_repeated(tmp_path):
+    with_url = scan(tmp_path, record(f"PUT {SIGV2}"))["findings"]
+    alone = scan(tmp_path, record(f"using key {KEY_ID}"))["findings"]
+
+    assert with_url[1]["evidence"] == "AKIA****"
+    assert alone[0]["evidence"] == "using key AKIA****"
+
+
 def test_two_secrets_and_a_repeat_on_one_line(tmp_path):
     result = scan(tmp_path, record(f"DB_PASSWORD={PASSWORD} Bearer {TOKEN} retry with {PASSWORD}"))
 
