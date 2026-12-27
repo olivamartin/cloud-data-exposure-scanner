@@ -236,17 +236,15 @@ def test_findings_order_and_reasons():
 
 
 def test_hardening_advice():
-    advice = hardening(build(tls(), GRANT, allow()))
-    assert "except for demo-app and an EmergencyAdministrator role" in advice
-    assert hardening(build(policy=None)).startswith("First identify the roles that need access")
+    assert hardening(build(tls(), GRANT, allow())) == "Applies. Keep access for: demo-app."
+    assert hardening(build(policy=None)).startswith("Applies. The policy names no roles yet")
     assert hardening(build(tags=PUBLIC)).startswith("Not needed")
 
 
 def test_hardening_exempts_services():
     cdn = allow({"Service": "cloudfront.amazonaws.com"})
     advice = hardening(build(tls(), allow({"Service": "logging.s3.amazonaws.com"})))
-    assert "except for logging.s3.amazonaws.com and an EmergencyAdministrator role" in advice
-    assert "aws:SourceArn" in advice
+    assert advice == "Applies. Keep access for: logging.s3.amazonaws.com."
     assert "cloudfront" not in hardening(build(tls(), GRANT, cdn))
 
 
@@ -288,7 +286,7 @@ def test_hardening_in_place_with_service():
     ],
 )
 def test_hardening_deny_is_incomplete(statement):
-    assert hardening(build(GRANT, statement)).startswith("Deny all access")
+    assert hardening(build(GRANT, statement)).startswith("Applies.")
 
 
 def test_service_principal_is_not_public():

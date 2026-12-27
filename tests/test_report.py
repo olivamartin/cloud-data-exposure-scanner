@@ -11,6 +11,8 @@ def _report(buckets, lines=0, logs=(), **summary):
         "summary": {"buckets": zeros | summary, "logs": zeros | {"HIGH": len(logs)}},
         "buckets": buckets,
         "logs": {"lines_scanned": lines, "findings": list(logs)},
+        "limits": ["Demo limit."],
+        "hardening": "Demo advice.",
     }
 
 
@@ -51,13 +53,14 @@ def test_scan_values_are_escaped():
 def test_buckets_and_summary_render():
     buckets = [_bucket("demo-clean"), _bucket("demo-open", "First.", "Second.")]
     page = render_html(_report(buckets, HIGH=2))
-    assert "2 buckets reviewed, 1 with findings." in page
+    assert 'Buckets</th><td>2</td><td>1</td><td>1</td><td>2</td>' in page
     assert "No misconfigurations found" in page
     assert 'rowspan="2">demo-open</th>' in page
     assert page.count("Fix demo.") == 2
     assert '<td rowspan="1">Harden demo-clean</td>' in page
     assert page.count("Harden demo-open") == 1
     assert "<strong>Why HIGH:</strong> Because First." in page
+    assert page.count("Demo limit.") == page.count("Demo advice.") == 1
     bucket_part, log_part = page.split("<h2>Log findings</h2>")
     assert ">HIGH</span><strong>2</strong>" in bucket_part
     assert ">LOW</span><strong>0</strong>" in bucket_part
@@ -82,7 +85,7 @@ def test_buckets_sorted_by_worst_finding():
 def test_no_buckets():
     page = render_html(_report([]))
     assert "contains no buckets" in page
-    assert "<table" not in page
+    assert "Bucket</th>" not in page
 
 
 def test_log_values_are_escaped():
@@ -94,7 +97,7 @@ def test_log_values_are_escaped():
 
 def test_log_finding_renders():
     page = render_html(_report([], lines=14, logs=[_log_finding()]))
-    assert "14 log lines scanned, 1 finding." in page
+    assert 'Log lines</th><td>14</td><td>1</td><td>13</td><td>1</td>' in page
     assert '<th scope="row">7<br>id demo-07</th>' in page
     assert '<code class="evidence">key=demo****</code>' in page
     assert "<strong>Why HIGH:</strong> Demo reason." in page

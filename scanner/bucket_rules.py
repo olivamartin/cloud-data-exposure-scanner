@@ -27,6 +27,12 @@ RESTRICTIVE_KEYS = (
     "aws:sourcevpce",
 )
 
+HARDENING = (
+    "For sensitive buckets, also deny all access to the bucket and its objects except for the roles that need it "
+    "and an EmergencyAdministrator role. Create that role first, to avoid being locked out. "
+    "AWS services have no role ARN: exempt them by aws:SourceArn, or they will be blocked."
+)
+
 
 def load_buckets(path):
     with open(path, encoding="utf-8") as file:
@@ -55,7 +61,7 @@ def audit_bucket(bucket):
 
 
 def hardening(bucket):
-    """Return extra protection advice for a bucket. It is not a finding."""
+    """Return how the HARDENING advice applies to a bucket. It is not a finding."""
     statements = _statements(bucket)
     for statement in statements:
         exempt = _deny_all_exceptions(statement)
@@ -79,17 +85,8 @@ def hardening(bucket):
         and p != "cloudfront.amazonaws.com"
     }
     if not roles | services:
-        return (
-            "First identify the roles that need access, allow them in the bucket policy and create an "
-            "EmergencyAdministrator role. Only then deny all other access to the bucket and its objects."
-        )
-    advice = (
-        f"Deny all access to the bucket and its objects except for {_names(roles | services)} and an "
-        "EmergencyAdministrator role. Create that role first, to avoid being locked out."
-    )
-    if services:
-        advice += " AWS services have no role ARN: exempt them by aws:SourceArn, or they will be blocked."
-    return advice
+        return "Applies. The policy names no roles yet: identify the ones that need access and allow them first."
+    return f"Applies. Keep access for: {_names(roles | services)}."
 
 
 def _names(arns):
@@ -190,7 +187,7 @@ def _block_public_access(bucket):
         yield _finding(
             "block-public-access",
             "HIGH",
-            f"{message} The export does not include ACLs, so it cannot confirm whether the data is public.",
+            message,
             why,
             f"{fix} Check the bucket and object ACLs: if any grants public access, escalate to critical.",
         )
@@ -203,8 +200,7 @@ def _cloudfront(bucket):
         yield _finding(
             "sensitive-cloudfront",
             "HIGH",
-            "Sensitive bucket is behind CloudFront. The export does not include the distribution settings, "
-            "so it cannot confirm whether the files are public.",
+            "Sensitive bucket is behind CloudFront.",
             f"A public distribution could serve the files to the internet, and {_data(bucket)}.",
             "Take the bucket out from behind CloudFront: remove the origin and its policy statement. "
             "Check the distribution: if it serves these files publicly, escalate to critical.",
@@ -275,7 +271,7 @@ def _transport(bucket):
                 "HIGH",
                 f"The HTTPS condition in statement {label} is backwards: it blocks HTTPS and does not block HTTP.",
                 "The policy looks correct but does the opposite: data can travel over HTTP and be intercepted.",
-                "In that statement, change the aws:SecureTransport value from true to false.",
+                f"In statement {label}, change the aws:SecureTransport value from true to false.",
             )
         if effect == "Allow" and "false" in values:
             inverted = True
@@ -284,7 +280,7 @@ def _transport(bucket):
                 "HIGH",
                 f"The HTTPS condition in statement {label} is backwards: it grants access over HTTP.",
                 "The policy looks correct but does the opposite: data can travel over HTTP and be intercepted.",
-                "In that statement, change the aws:SecureTransport value from false to true.",
+                f"In statement {label}, change the aws:SecureTransport value from false to true.",
             )
 
     on_bucket, on_objects = _coverage(bucket, [s for s in statements if _enforces_tls(s)])
@@ -490,7 +486,7 @@ def _kms_access(bucket):
             "kms-access",
             "MEDIUM",
             f"Can decrypt but the bucket policy does not grant it access: {', '.join(others)}.",
-            "More identities than expected can decrypt. They still need access to the files, but IAM policies "
-            "are not in the export, so access that way cannot be ruled out.",
+            "More identities than expected can decrypt. They still need access to the files, which their IAM "
+            "policies could give them.",
             "Confirm it is needed or remove it from the key policy.",
         )

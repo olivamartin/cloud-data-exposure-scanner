@@ -1,7 +1,20 @@
 from datetime import UTC, datetime
 from html import escape
 
-from scanner.bucket_rules import SEVERITIES, audit_bucket, hardening, priority
+from scanner.bucket_rules import (
+    HARDENING,
+    SEVERITIES,
+    audit_bucket,
+    hardening,
+    priority,
+)
+
+LIMITS = (
+    "Bucket and object ACLs are not in the export: a bucket without Block Public Access could already be public.",
+    "CloudFront distribution settings are not in the export: it does not show who can open the files it serves.",
+    "IAM policies are not in the export: other roles could have access that the bucket policy does not show.",
+    "Logs are checked for known secret names and formats: a secret in any other form is not detected.",
+)
 
 
 def build_report(buckets, logs):
@@ -23,6 +36,8 @@ def build_report(buckets, logs):
             "buckets": _count_severities(f for result in results for f in result["findings"]),
             "logs": _count_severities(logs["findings"]),
         },
+        "limits": list(LIMITS),
+        "hardening": HARDENING,
         "buckets": results,
         "logs": logs,
     }
@@ -47,12 +62,16 @@ th, td { border: 1px solid #767676; padding: .5rem .75rem; text-align: left; ver
 thead th { background: #eee; overflow-wrap: normal; }
 tbody th { width: 18%; }
 tbody { border-top: 3px solid #1a1a1a; }
+table.overview { width: auto; min-width: 0; }
+table.overview tbody th { width: auto; }
+.overview td { text-align: right; }
 .status, .severity { font-weight: 700; white-space: nowrap; overflow-wrap: normal; }
 .CRITICAL { color: #8b0000; }
 .HIGH { color: #9c3600; }
 .MEDIUM { color: #6b5300; }
 .LOW { color: #1f4e79; }
 .OK { color: #1a5e20; }
+.FINDINGS { color: #86194b; }
 code { font-size: .9em; }
 .evidence { display: block; margin-top: .5rem; padding: .25rem .5rem; background: #f4f4f4;
   border: 1px solid #767676; white-space: pre-wrap; }
@@ -98,6 +117,30 @@ def _summary(counts):
     return f'<ul class="summary">\n{items}\n</ul>'
 
 
+def _overview(buckets, logs):
+    scanned = logs["lines_scanned"]
+    affected = sum(1 for bucket in buckets if bucket["findings"])
+    lines = len({finding["line"] for finding in logs["findings"]})
+    rows = (
+        ("Buckets", len(buckets), affected, sum(len(bucket["findings"]) for bucket in buckets)),
+        ("Log lines", scanned, lines, len(logs["findings"])),
+    )
+    body = "\n".join(
+        f'<tr><th scope="row">{name}</th><td>{total}</td><td>{found}</td><td>{total - found}</td>'
+        f"<td>{findings}</td></tr>"
+        for name, total, found, findings in rows
+    )
+    return f"""<table class="overview">
+<thead>
+<tr><th scope="col">Analyzed</th><th scope="col">Total</th><th scope="col">With findings</th>
+<th scope="col">Without findings</th><th scope="col">Findings</th></tr>
+</thead>
+<tbody>
+{body}
+</tbody>
+</table>"""
+
+
 def _log_row(finding):
     line = escape(str(finding["line"]))
     if finding["id"] is not None:
@@ -138,9 +181,7 @@ def render_html(report):
     """Return the report as one self-contained HTML page. Every report value is escaped."""
     buckets = report["buckets"]
     logs = report["logs"]
-    reviewed = f"{_count(len(buckets), 'bucket')} reviewed"
-    scanned = f"{_count(logs['lines_scanned'], 'log line')} scanned"
-    with_findings = sum(1 for bucket in buckets if bucket["findings"])
+    limits = "\n".join(f"<li>{escape(limit)}</li>" for limit in report["limits"])
     if buckets:
         body = "\n".join(_bucket_rows(bucket) for bucket in buckets)
         table = f"""<div class="scroll" role="region" aria-label="Bucket findings" tabindex="0">
@@ -167,12 +208,17 @@ def render_html(report):
 <main>
 <h1>S3 and log security report</h1>
 <p>Generated <time datetime="{escape(report["generated_at"])}">{escape(report["generated_at"])}</time></p>
+<h2>Overview</h2>
+{_overview(buckets, logs)}
+<h2>What this scan cannot see</h2>
+<ul>
+{limits}
+</ul>
 <h2>Bucket findings</h2>
-<p>{reviewed}, {with_findings} with findings.</p>
 {_summary(report["summary"]["buckets"])}
 {table}
+<p><strong>Hardening:</strong> {escape(report["hardening"])}</p>
 <h2>Log findings</h2>
-<p>{scanned}, {_count(len(logs["findings"]), "finding")}.</p>
 {_summary(report["summary"]["logs"])}
 {_logs_section(logs)}
 </main>
