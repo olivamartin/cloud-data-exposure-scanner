@@ -46,8 +46,47 @@ METHOD_TEXT = {
     ),
 }
 
+# Fixed start of a key id or JWT: it tells the type of secret and is the same for everyone.
+TYPE_MARKER = re.compile(r"AKIA|ASIA|eyJ")
+
 # (pattern, rule, severity, message, why, recommendation). The last group that matches is the secret.
 DETECTORS = [
+    (
+        re.compile(
+            r"""\b[a-z][a-z0-9+.-]{1,20}+://[^\s:/@"'<>]{0,100}+:([^\s/"'<>]{1,200})@""",
+            re.IGNORECASE,
+        ),
+        "url-password",
+        "CRITICAL",
+        "URL with a password, such as a database connection, is written to the log.",
+        "Anyone who can read the log gets the password together with the user and server it belongs to.",
+        "Change the password, keep it in a secrets manager and log the URL without credentials.",
+    ),
+    (
+        re.compile(
+            r"-----BEGIN [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----"
+            r"(?=(?:(?!-----).){0,200}?[A-Za-z0-9+/=]{16})(.*?)(?:-----END|\Z)",
+            re.DOTALL,
+        ),
+        "private-key",
+        "CRITICAL",
+        "Private key is written to the log.",
+        "Anyone who can read the log can act as the owner of the key until it is replaced.",
+        "Replace the key pair, revoke the old one and keep private keys in a secrets manager.",
+    ),
+    (
+        # Only after "Authorization", and not a lowercase word: "basic authentication" is ordinary text.
+        re.compile(
+            r"""(?i:\bauthorization\\*+["']?[ \t]*+[:=][ \t]*+\\*+["']?basic)[ \t]++"""
+            r"""(?=[a-z]*+[A-Z0-9+/=_-])([\w+/-]{6,}+={0,2})""",
+            re.ASCII,
+        ),
+        "basic-auth",
+        "CRITICAL",
+        "Basic Authorization header is written to the log.",
+        "It holds the user and password in base64, which anyone can decode, and it does not expire.",
+        "Change the password and drop the Authorization header from logs.",
+    ),
     (
         re.compile(
             r"\bbearer[ \t]++(?=[\w.~+/-]*\d)([\w.~+/=-]{16,}+)"
@@ -186,7 +225,7 @@ def _detect(text, findings, secrets):
         for match in pattern.finditer(text):
             secret = match[match.lastindex]
             # Do not report twice a token that is already part of another secret.
-            if not any(secret in known for known in secrets):
+            if _is_secret(secret) and not any(secret in known for known in secrets):
                 finding = _finding(*details)
                 if finding["rule"] == "presigned-url":
                     before_url = text[: text.rfind(" ", 0, match.start()) + 1][-20:].rstrip()
@@ -194,7 +233,7 @@ def _detect(text, findings, secrets):
                     if method:
                         finding["message"], finding["why"] = METHOD_TEXT[method[0][-3:].upper()]
                 elif finding["rule"] == "access-key-id":
-                    finding["evidence"] = secret[:4] + "****"
+                    finding["evidence"] = _hidden(secret)
                 findings.append(finding)
                 secrets.append(secret)
     secrets += SESSION_TOKEN.findall(text)
@@ -220,8 +259,13 @@ def _assigned(name):
     )
 
 
+def _hidden(secret):
+    marker = TYPE_MARKER.match(secret)
+    return (marker[0] if marker else "") + "****"
+
+
 def _mask(text, secrets):
-    """Hide every occurrence of each secret; long ones keep 4 characters to identify them."""
+    """Hide every occurrence of each secret."""
     if len(secrets) > MAX_SECRETS:
         # Too many to replace one by one in a hostile line: hide all of it.
         return "****"
@@ -229,7 +273,7 @@ def _mask(text, secrets):
         longest_first = sorted(set(secrets), key=len, reverse=True)
         text = re.sub(
             "|".join(map(re.escape, longest_first)),
-            lambda m: (m[0][:4] if len(m[0]) >= 20 else "") + "****",
+            lambda m: _hidden(m[0]),
             text,
         )
     # JSON can decode to lone surrogates, which cannot be written to a UTF-8 report.
