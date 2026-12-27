@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from scanner.bucket_rules import audit_bucket, load_buckets
+from scanner.bucket_rules import audit_bucket, hardening, load_buckets
 
 NAME = "demo-bucket"
 ARN = f"arn:aws:s3:::{NAME}"
@@ -62,15 +62,15 @@ def test_compliant_bucket_is_ok():
     "overrides, severity",
     [
         ({"public_access_block": dict.fromkeys(BPA, True) | {BPA[0]: False}}, "HIGH"),
-        ({"public_access_block": dict.fromkeys(BPA, "true")}, "CRITICAL"),
-        ({"public_access_block": dict.fromkeys(BPA, False)}, "CRITICAL"),
-        ({"public_access_block": None, "tags": PUBLIC}, "MEDIUM"),
+        ({"public_access_block": dict.fromkeys(BPA, "true")}, "HIGH"),
+        ({"public_access_block": dict.fromkeys(BPA, False)}, "HIGH"),
+        ({"public_access_block": None, "tags": PUBLIC}, "LOW"),
     ],
 )
 def test_block_public_access(overrides, severity):
     bucket = build(**overrides)
     assert found(bucket, "block-public-access") == [("block-public-access", severity)]
-    assert ("ACLs" in audit_bucket(bucket)[0]["recommendation"]) == (severity == "CRITICAL")
+    assert ("ACLs" in audit_bucket(bucket)[0]["recommendation"]) == (severity == "HIGH")
 
 
 @pytest.mark.parametrize(
@@ -78,7 +78,7 @@ def test_block_public_access(overrides, severity):
     [
         (None, {}, "HIGH"),
         ({"type": "nope"}, PUBLIC, "MEDIUM"),
-        ({"type": "SSE-S3"}, {}, "HIGH"),
+        ({"type": "SSE-S3"}, {}, "MEDIUM"),
         ({"type": "SSE-S3"}, PUBLIC, None),
         ({"type": "DSSE-KMS", "key_id": "alias/demo"}, {}, None),
         ({"type": "SSE-KMS"}, {}, "MEDIUM"),
@@ -180,6 +180,8 @@ def test_public_principal_restricted(condition):
         {"StringLike": {"aws:PrincipalOrgID": "o-*"}},
         {"StringEquals": {"aws:PrincipalOrgID": []}},
         {"IpAddress": {"aws:SourceIp": "192.0.2.0/24"}},
+        {"ArnLike": {"aws:SourceArn": "arn:aws:cloudfront::*"}},
+        {"StringNotEquals": {"aws:SourceArn": "arn:aws:cloudfront::123456789012:distribution/DEMO"}},
     ],
 )
 def test_public_principal_weak_condition(condition):
@@ -190,7 +192,8 @@ def test_public_principal_weak_condition(condition):
 def test_public_principal_source_arn_names_service():
     condition = {"ArnLike": {"aws:SourceArn": "arn:aws:cloudfront::123456789012:distribution/DEMO"}}
     [finding] = audit_bucket(build(tls(), GRANT, allow(condition=condition, Sid="DemoCdn")))
-    assert "DemoCdn" in finding["message"] and "aws:sourcearn" in finding["message"]
+    assert finding["severity"] == "MEDIUM"
+    assert "DemoCdn" in finding["message"] and "aws:SourceArn" in finding["message"]
     assert "cloudfront.amazonaws.com" in finding["recommendation"]
 
 
@@ -202,6 +205,83 @@ def test_public_principal_unconditional_sorts_first(statement):
     partial = dict.fromkeys(BPA, True) | {BPA[0]: False}
     findings = audit_bucket(build(tls(), GRANT, statement, public_access_block=partial))
     assert [f["severity"] for f in findings] == ["CRITICAL", "HIGH"]
+
+
+@pytest.mark.parametrize(
+    "action, severity",
+    [("s3:GetObject", "LOW"), (["s3:GetObject", "s3:PutObject"], "CRITICAL"), ("s3:*", "CRITICAL")],
+)
+def test_public_principal_not_sensitive(action, severity):
+    bucket = build(tls(), GRANT, allow() | {"Action": action}, tags=PUBLIC)
+    assert found(bucket, "public-principal") == [("public-principal", severity)]
+
+
+def test_findings_order_and_reasons():
+    bucket = build(public_access_block=None, cloudfront_origin=True, policy=None, encryption={"type": "SSE-S3"})
+    findings = audit_bucket(bucket)
+    assert [f["rule"] for f in findings] == [
+        "block-public-access",
+        "sensitive-cloudfront",
+        "missing-policy",
+        "encryption",
+    ]
+    assert all(f["why"] for f in findings)
+
+
+def test_hardening_advice():
+    advice = hardening(build(tls(), GRANT, allow()))
+    assert "except for demo-app and an EmergencyAdministrator role" in advice
+    assert hardening(build(policy=None)).startswith("First identify the roles that need access")
+    assert hardening(build(tags=PUBLIC)).startswith("Not required")
+
+
+def test_hardening_exempts_services():
+    cdn = allow({"Service": "cloudfront.amazonaws.com"})
+    advice = hardening(build(tls(), cdn, tags=PUBLIC))
+    assert "except for cloudfront.amazonaws.com and an EmergencyAdministrator role" in advice
+    assert "aws:SourceArn" in advice
+    assert "cloudfront" not in hardening(build(tls(), GRANT, cdn))
+
+
+EMERGENCY = "arn:aws:iam::123456789012:role/EmergencyAdministrator"
+
+
+def deny_except(*arns, operator="StringNotEquals", **overrides):
+    return tls(Condition={operator: {"aws:PrincipalArn": list(arns)}}, **overrides)
+
+
+def test_hardening_already_in_place():
+    bucket = build(tls(), GRANT, deny_except(ROLE, EMERGENCY))
+    assert audit_bucket(bucket) == []
+    assert hardening(bucket) == (
+        "Already in place: all access is denied except for EmergencyAdministrator, demo-app."
+    )
+    advice = hardening(build(tls(), GRANT, deny_except(ROLE, operator="ArnNotLike")))
+    assert "Already in place" in advice and "Add an EmergencyAdministrator role" in advice
+
+
+def test_hardening_in_place_with_service():
+    distribution = "arn:aws:cloudfront::123456789012:distribution/DEMO"
+    exceptions = {"aws:PrincipalArn": [EMERGENCY], "aws:SourceArn": distribution}
+    bucket = build(tls(Condition={"StringNotEquals": exceptions}))
+    assert hardening(bucket) == (
+        "Already in place: all access is denied except for DEMO, EmergencyAdministrator."
+    )
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        deny_except(ROLE, Resource=f"{ARN}/*"),
+        deny_except(ROLE, Action="s3:GetObject"),
+        deny_except(ROLE, Effect="Allow"),
+        deny_except(ROLE, operator="StringEquals"),
+        deny_except("*"),
+        tls(),
+    ],
+)
+def test_hardening_deny_is_incomplete(statement):
+    assert hardening(build(GRANT, statement)).startswith("Deny all access")
 
 
 def test_service_principal_is_not_public():
@@ -232,9 +312,9 @@ def test_kms_access_skipped_without_kms():
 
 def test_name_only_bucket_is_not_safe():
     assert found({"name": NAME}, "block-public-access", "encryption", "missing-policy") == [
-        ("block-public-access", "CRITICAL"),
-        ("encryption", "HIGH"),
+        ("block-public-access", "HIGH"),
         ("missing-policy", "HIGH"),
+        ("encryption", "HIGH"),
     ]
 
 
