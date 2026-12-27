@@ -166,7 +166,7 @@ def test_two_secrets_and_a_repeat_on_one_line(tmp_path):
 def test_secret_in_id_is_masked(tmp_path):
     result = scan(tmp_path, json.dumps({"id": JWT, "message": f"TOKEN={PASSWORD}"}))
 
-    assert result["findings"][0]["id"] == "eyJm****"
+    assert result["findings"][0]["id"] == "eyJ****"
     assert_hidden(result, JWT, PASSWORD)
 
 
@@ -224,5 +224,54 @@ def test_sorted_by_severity_then_line(tmp_path):
 def test_secret_in_variable_name_is_masked_in_the_advice(tmp_path):
     result = scan(tmp_path, record(f"{TOKEN}_PASSWORD={TOKEN}"))
 
-    assert result["findings"][0]["recommendation"].startswith("Rotate fake****_PASSWORD")
+    assert result["findings"][0]["recommendation"].startswith("Rotate ****_PASSWORD")
     assert_hidden(result, TOKEN)
+
+
+PEM_BODY = "FakeKeyBody000111222333444555"
+BASIC = "ZmFrZTpmYWtlLXBhc3M="
+
+
+@pytest.mark.parametrize(
+    ("line", "rule", "secret"),
+    [
+        (record("connect postgres://demo:Fake1pass@db.example/x"), "url-password", "Fake1pass"),
+        (record("connect redis://:Fake1p@ss@db.example:6379"), "url-password", "Fake1p"),
+        (record(DATABASE_URL="mysql+pymysql://demo:Fake1pass@db.example/x"), "url-password", "Fake1pass"),
+        (record(f"-----BEGIN RSA PRIVATE KEY-----\n{PEM_BODY}\n-----END RSA PRIVATE KEY-----"), "private-key", PEM_BODY),
+        (record(f"-----BEGIN PRIVATE KEY-----\\n{PEM_BODY}\\nMore0"), "private-key", PEM_BODY),
+        (record(f"Authorization: Basic {BASIC}"), "basic-auth", BASIC),
+        (record(headers={"Authorization": f"Basic {BASIC}"}), "basic-auth", BASIC),
+        (record(json.dumps(json.dumps({"authorization": f"Basic {BASIC}"}))), "basic-auth", BASIC),
+    ],
+)
+def test_url_password_private_key_and_basic_auth(tmp_path, line, rule, secret):
+    result = scan(tmp_path, line)
+
+    assert rules(result) == [rule]
+    assert result["findings"][0]["severity"] == "CRITICAL"
+    assert_hidden(result, secret, "p@ss", "More0")
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "GET https://demo.example:8443/a@b",
+        "postgres://demo@db.example/x",
+        "postgres://demo:****@db.example/x and postgres://demo:${DB_PASS}@db.example/x",
+        "-----BEGIN PUBLIC KEY-----FakeKeyBody000111222333-----END PUBLIC KEY-----",
+        "-----BEGIN PRIVATE KEY-----[REDACTED]-----END PRIVATE KEY-----",
+        "basic authentication required",
+        "Authorization: Basic authentication failed",
+        "Authorization: Basic ****",
+    ],
+)
+def test_harmless_urls_keys_and_headers(tmp_path, message):
+    assert rules(scan(tmp_path, record(message))) == []
+
+
+def test_only_the_type_marker_of_a_secret_is_shown(tmp_path):
+    long_password = "FakeLongPassword000111222"
+    result = scan(tmp_path, record(f"TOKEN={long_password} {JWT} {KEY_ID}"))
+
+    assert result["findings"][0]["evidence"] == "TOKEN=**** eyJ**** AKIA****"
