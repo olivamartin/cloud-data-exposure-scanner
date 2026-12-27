@@ -219,3 +219,10 @@ def test_sorted_by_severity_then_line(tmp_path):
     ]
     assert result["lines_scanned"] == 4
     assert result["findings"][0]["id"] == "d1"
+
+
+def test_secret_in_variable_name_is_masked_in_the_advice(tmp_path):
+    result = scan(tmp_path, record(f"{TOKEN}_PASSWORD={TOKEN}"))
+
+    assert result["findings"][0]["recommendation"].startswith("Rotate fake****_PASSWORD")
+    assert_hidden(result, TOKEN)

@@ -148,7 +148,9 @@ def _scan_line(number, line):
             "line": number,
             "id": None if record_id is None else _mask(str(record_id), secrets),
             **finding,
+            # Both may name the variable, and the log controls that name.
             "message": _mask(finding["message"], secrets),
+            "recommendation": _mask(finding["recommendation"], secrets),
             "evidence": finding.get("evidence", evidence) if repeated else evidence,
         }
         for finding in findings
@@ -214,7 +216,7 @@ def _assigned(name):
         "CRITICAL",
         f"Secret value assigned to {name} is written to the log.",
         "Anyone who can read the log can use this credential, normally until someone changes it.",
-        "Rotate the credential, stop writing environment variables to logs and keep it in a secrets manager.",
+        f"Rotate {name}, stop writing environment variables to logs and keep it in a secrets manager.",
     )
 
 
