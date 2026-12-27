@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from html import escape
 
-from scanner.bucket_rules import SEVERITIES, audit_bucket
+from scanner.bucket_rules import SEVERITIES, audit_bucket, hardening, priority
 
 
 def build_report(buckets):
@@ -9,7 +9,14 @@ def build_report(buckets):
     for bucket in buckets:
         findings = audit_bucket(bucket)
         status = "FINDINGS" if findings else "OK"
-        results.append({"name": bucket["name"], "status": status, "findings": findings})
+        results.append({
+            "name": bucket["name"],
+            "status": status,
+            "findings": findings,
+            "hardening": hardening(bucket),
+        })
+    # Buckets follow the priority of their worst finding; OK buckets go last.
+    results.sort(key=lambda r: priority(r["findings"][0]) if r["findings"] else (len(SEVERITIES),))
     severities = [f["severity"] for result in results for f in result["findings"]]
     return {
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -19,7 +26,7 @@ def build_report(buckets):
 
 
 STYLE = """
-body { margin: 0 auto; max-width: 75rem; padding: 1.5rem; background: #fff; color: #1a1a1a;
+body { margin: 0 auto; max-width: 90rem; padding: 1.5rem; background: #fff; color: #1a1a1a;
   font: 1rem/1.5 system-ui, sans-serif; }
 ul.summary { display: flex; flex-wrap: wrap; gap: .75rem; padding: 0; list-style: none; }
 ul.summary li { min-width: 8rem; padding: .5rem 1rem; border: 1px solid #767676; }
@@ -56,13 +63,15 @@ def _bucket_rows(bucket):
         f'<th scope="rowgroup" rowspan="{span}">{escape(bucket["name"])}</th>'
         f'<td class="status {status}" rowspan="{span}">{status}</td>'
     )
+    tail = f'<td rowspan="{span}">{escape(bucket["hardening"])}</td>'
     cells = [
         f'<td class="severity {escape(f["severity"])}">{escape(f["severity"])}</td>'
-        f"<td><code>{escape(f['rule'])}</code><br>{escape(f['message'])}</td>"
+        f"<td><code>{escape(f['rule'])}</code><br>{escape(f['message'])}"
+        f"<br><strong>Why {escape(f['severity'])}:</strong> {escape(f['why'])}</td>"
         f"<td>{escape(f['recommendation'])}</td>"
         for f in findings
     ] or ['<td colspan="3">No misconfigurations found</td>']
-    rows = [f"<tr>{head}{cells[0]}</tr>", *(f"<tr>{cell}</tr>" for cell in cells[1:])]
+    rows = [f"<tr>{head}{cells[0]}{tail}</tr>", *(f"<tr>{cell}</tr>" for cell in cells[1:])]
     return "<tbody>\n" + "\n".join(rows) + "\n</tbody>"
 
 
@@ -83,7 +92,7 @@ def render_html(report):
 <caption>Configuration findings per bucket, most severe first</caption>
 <thead>
 <tr><th scope="col">Bucket</th><th scope="col">Status</th><th scope="col">Severity</th>
-<th scope="col">Finding</th><th scope="col">Recommended action</th></tr>
+<th scope="col">Finding</th><th scope="col">Recommended action</th><th scope="col">Hardening</th></tr>
 </thead>
 {body}
 </table>
